@@ -49,6 +49,7 @@ jobs:
       - name: Assemble and verify APK
         run: |
           # Logs need sign-in to read; surface the first errors as annotations, which anyone can see.
+          set -o pipefail
           gradle --no-daemon :app:assembleDebug :app:lintDebug 2>&1 | tee build.log || {
             { grep -E '^e: |: error: |: Error: ' build.log || grep -A3 'What went wrong' build.log; } | head -10 | sed 's/%/%25/g; s/^/::error::/'
             exit 1
