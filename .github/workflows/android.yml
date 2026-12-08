@@ -5,56 +5,13 @@ on:
 permissions:
   contents: read
 jobs:
-  import-source:
-    name: Prepare repository source
-    runs-on: ubuntu-24.04
-    permissions:
-      contents: write
-    outputs:
-      commit: ${{ steps.prepare.outputs.commit }}
-    steps:
-      - uses: actions/checkout@v4
-      - id: prepare
-        shell: bash
-        run: |
-          if [[ ! -f qingliu-import.zip ]]; then
-            echo "commit=$GITHUB_SHA" >> "$GITHUB_OUTPUT"
-            exit 0
-          fi
-          [[ "$GITHUB_REF" == 'refs/heads/main' ]]
-          echo '6518e025ccd2a203177a0c419876102b8db255da4c36c6285088324c82286ccc  qingliu-import.zip' | sha256sum -c -
-          python3 - <<'PY'
-          from pathlib import Path, PurePosixPath
-          from zipfile import ZipFile
-          roots = {'app', 'scripts', 'tests'}
-          top = {'.gitignore', 'README.md', 'build.gradle', 'gradle.properties', 'settings.gradle'}
-          with ZipFile('qingliu-import.zip') as archive:
-              for entry in archive.infolist():
-                  if entry.is_dir():
-                      continue
-                  path = PurePosixPath(entry.filename)
-                  if path.is_absolute() or '..' in path.parts or chr(92) in entry.filename:
-                      raise ValueError(entry.filename)
-                  if path.parts[0] not in roots and entry.filename not in top:
-                      continue
-                  out = Path(path)
-                  out.parent.mkdir(parents=True, exist_ok=True)
-                  out.write_bytes(archive.read(entry))
-          PY
-          git rm qingliu-import.zip
-          git add .gitignore README.md app build.gradle gradle.properties scripts settings.gradle tests
-          git -c user.name='github-actions[bot]' -c user.email='41898282+github-actions[bot]@users.noreply.github.com' commit -m 'Import Qingliu Android source tree'
-          git push origin HEAD:refs/heads/main
-          echo "commit=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
   apk:
     name: Build, lint and sign-check APK
-    needs: import-source
     runs-on: ubuntu-24.04
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: ${{ needs.import-source.outputs.commit }}
           persist-credentials: false
       - uses: actions/setup-java@v4
         with:
@@ -68,7 +25,23 @@ jobs:
           javac -d /tmp/qingliu-tests app/src/main/java/dev/presoul/streamline/TrackerList.java tests/dev/presoul/streamline/TrackerListTest.java
           java -cp /tmp/qingliu-tests dev.presoul.streamline.TrackerListTest
       - name: Install Android SDK and NDK
-        run: sdkmanager 'platforms;android-36' 'build-tools;36.0.0' 'ndk;28.2.13676358'
+        shell: bash
+        run: |
+          sdk="${ANDROID_HOME:-$RUNNER_TEMP/android-sdk}"
+          mkdir -p "$sdk"
+          manager="$(find "$sdk/cmdline-tools" -path '*/bin/sdkmanager' -type f 2>/dev/null | sort -V | tail -1 || true)"
+          if [[ ! -x "$manager" ]]; then
+            curl -fL --retry 3 https://dl.google.com/android/repository/commandlinetools-linux-11076708_latest.zip -o "$RUNNER_TEMP/android-cli.zip"
+            unzip -q "$RUNNER_TEMP/android-cli.zip" -d "$RUNNER_TEMP/android-cli"
+            mkdir -p "$sdk/cmdline-tools"
+            mv "$RUNNER_TEMP/android-cli/cmdline-tools" "$sdk/cmdline-tools/12.0"
+            manager="$sdk/cmdline-tools/12.0/bin/sdkmanager"
+          fi
+          (set +o pipefail; yes | "$manager" --sdk_root="$sdk" --licenses >/dev/null)
+          "$manager" --sdk_root="$sdk" 'platforms;android-36' 'build-tools;36.0.0' 'ndk;28.2.13676358'
+          test -x "$sdk/ndk/28.2.13676358/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android26-clang"
+          echo "ANDROID_HOME=$sdk" >> "$GITHUB_ENV"
+          echo "ANDROID_SDK_ROOT=$sdk" >> "$GITHUB_ENV"
       - name: Cross-compile aria2 and OpenSSL
         env:
           JOBS: '4'
