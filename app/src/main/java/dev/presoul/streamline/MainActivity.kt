@@ -190,13 +190,13 @@ class MainActivity : ComponentActivity() {
         val links = linksIn(clipboardText()).filter { link -> tasks.none { it.source == link } }
         if (links.isNotEmpty()) clipOffer = links.joinToString("\n")
     }
-    private fun setTurtle(on: Boolean) {
+    private fun applyTurtle(on: Boolean) {
         turtle = on
         Engine.prefs(this).edit().putBoolean("turtle", on).apply()
         if (DownloadService.running) startOp(DownloadService.SPEED)
         snack(if (on) "低速模式已开启：${fmt(turtleKiB * 1024L)}/s" else "已恢复不限速")
     }
-    private fun setTurtleKiB(kib: Int) {
+    private fun applyTurtleKiB(kib: Int) {
         turtleKiB = kib
         Engine.prefs(this).edit().putInt("turtleKiB", kib).apply()
         if (turtle && DownloadService.running) startOp(DownloadService.SPEED)
@@ -455,7 +455,7 @@ class MainActivity : ComponentActivity() {
             item(key = "speed") {
                 SpeedCard(
                     speedHistory, turtle, "${fmt(turtleKiB * 1024L)}/s",
-                    onTurtle = { setTurtle(!turtle) },
+                    onTurtle = { applyTurtle(!turtle) },
                     onPauseAll = if (items.any { it.status == "active" || it.status == "waiting" }) ({ startOp(DownloadService.PAUSE_ALL) }) else null,
                     onResumeAll = if (items.any { it.status == "paused" && !it.choose }) ({ startOp(DownloadService.RESUME_ALL) }) else null,
                 )
@@ -735,7 +735,7 @@ class MainActivity : ComponentActivity() {
                         limits.forEachIndexed { i, kib ->
                             SegmentedButton(
                                 selected = turtleKiB == kib,
-                                onClick = { setTurtleKiB(kib) },
+                                onClick = { applyTurtleKiB(kib) },
                                 shape = SegmentedButtonDefaults.itemShape(i, limits.size),
                                 icon = {},
                             ) { Text(if (kib < 1024) "${kib}K" else "${kib / 1024}M", maxLines = 1) }
