@@ -1,0 +1,7 @@
+.gradle/
+**/build/
+.engine/
+app/src/main/jniLibs/
+app/src/main/assets/licenses/
+local.properties
+*.apk
