@@ -3,6 +3,7 @@
 package dev.presoul.streamline
 
 import android.Manifest
+import android.content.ActivityNotFoundException
 import android.content.ClipboardManager
 import android.content.Intent
 import android.content.pm.PackageManager
@@ -10,6 +11,7 @@ import android.content.res.Configuration
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
+import android.webkit.MimeTypeMap
 import androidx.activity.ComponentActivity
 import androidx.activity.SystemBarStyle
 import androidx.activity.compose.BackHandler
@@ -60,6 +62,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.core.content.FileProvider
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -88,7 +91,7 @@ class MainActivity : ComponentActivity() {
     private var exporting: String? = null
     private lateinit var trackers: TrackerStore
     private val ui by lazy { getSharedPreferences("ui", 0) }
-    private val downloadsPath by lazy { Engine(this).downloads.path }
+    private val engine by lazy { Engine(this) }
     @Suppress("DEPRECATION")
     private val versionName by lazy { runCatching { packageManager.getPackageInfo(packageName, 0).versionName }.getOrNull() ?: "" }
 
@@ -104,10 +107,11 @@ class MainActivity : ComponentActivity() {
                     requireNotNull(contentResolver.openOutputStream(uri, "w")).use { from.copyTo(it, 128 * 1024) }
                 }
             }.isSuccess
-            snack(if (done) "文件已导出" else "导出失败，请检查空间或目标位置")
+            snack(if (done) "已另存一份" else "另存失败，请检查空间或目标位置")
         }
     }
     private val notifications = registerForActivityResult(ActivityResultContracts.RequestPermission()) {}
+    private val storage = registerForActivityResult(ActivityResultContracts.RequestPermission()) {}
 
     override fun onCreate(state: Bundle?) {
         super.onCreate(state)
@@ -122,6 +126,12 @@ class MainActivity : ComponentActivity() {
         TrackerWorker.schedule(this)
         io.launch { trackers.refresh(false) }
         if (state == null) accept(intent)
+        // Android 8–10 needs this to save into the shared Download/轻流 folder; without it downloads stay in app storage.
+        if (state == null && Build.VERSION.SDK_INT <= 29 && checkSelfPermission(Manifest.permission.WRITE_EXTERNAL_STORAGE) != PackageManager.PERMISSION_GRANTED &&
+            !getPreferences(0).getBoolean("askedStorage", false)) {
+            getPreferences(0).edit().putBoolean("askedStorage", true).apply()
+            storage.launch(Manifest.permission.WRITE_EXTERNAL_STORAGE)
+        }
         setContent {
             val dark = isDark(themeMode)
             LaunchedEffect(dark) { applyBars(dark) }
@@ -141,7 +151,10 @@ class MainActivity : ComponentActivity() {
         super.onStart()
         uiStarted = true
         DownloadService.uiVisible = true
-        if (!DownloadService.running) startOp(DownloadService.INSPECT)
+        // Only start aria2 when there is something to resume; otherwise just show the saved history.
+        if (!DownloadService.running) {
+            if (engine.hasSession()) startOp(DownloadService.INSPECT) else io.launch { DownloadService.preload(this@MainActivity) }
+        }
     }
     override fun onStop() { uiStarted = false; DownloadService.uiVisible = false; super.onStop() }
     override fun onDestroy() { io.cancel(); super.onDestroy() }
@@ -171,8 +184,8 @@ class MainActivity : ComponentActivity() {
         val value = when (i?.action) { Intent.ACTION_VIEW -> i.dataString; Intent.ACTION_SEND -> i.getStringExtra(Intent.EXTRA_TEXT); else -> null }
         if (!value.isNullOrBlank()) { input = value.trim(); showInput = true }
     }
-    private fun startOp(op: String, value: String? = null, uri: Uri? = null) {
-        val i = Intent(this, DownloadService::class.java).setAction(op)
+    private fun startOp(op: String, value: String? = null, uri: Uri? = null, delete: Boolean = false) {
+        val i = Intent(this, DownloadService::class.java).setAction(op).putExtra("delete", delete)
         value?.let { i.putExtra("value", it) }
         uri?.let { i.setData(it).addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION) }
         try { startForegroundService(i) } catch (_: RuntimeException) { snack("暂时无法启动下载服务") }
@@ -186,10 +199,16 @@ class MainActivity : ComponentActivity() {
     }
     private fun snack(text: String) { if (text.isNotBlank()) messages.trySend(text) }
     private fun files(task: Task): List<File> = runCatching {
-        val prefix = Engine(this).downloads.canonicalPath + File.separator
-        task.paths.map { File(it).canonicalFile }.filter { it.path.startsWith(prefix) && it.isFile }
+        task.paths.map { File(it).canonicalFile }.filter { engine.rootOf(it) != null && it.isFile }
     }.getOrDefault(emptyList())
     private fun export(file: File) { exporting = file.path; exporter.launch(file.name) }
+    private fun openFile(file: File) {
+        val uri = runCatching { FileProvider.getUriForFile(this, "$packageName.files", file) }.getOrNull()
+        if (uri == null) { snack("无法打开该文件"); return }
+        val mime = MimeTypeMap.getSingleton().getMimeTypeFromExtension(file.extension.lowercase()) ?: "*/*"
+        try { startActivity(Intent(Intent.ACTION_VIEW).setDataAndType(uri, mime).addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)) }
+        catch (_: ActivityNotFoundException) { snack("没有可以打开此文件的应用") }
+    }
     private fun clipboardText(): String =
         getSystemService(ClipboardManager::class.java)?.primaryClip?.takeIf { it.itemCount > 0 }
             ?.getItemAt(0)?.coerceToText(this)?.toString().orEmpty()
@@ -199,7 +218,7 @@ class MainActivity : ComponentActivity() {
         var tab by rememberSaveable { mutableIntStateOf(0) }
         var detailGid by rememberSaveable { mutableStateOf<String?>(null) }
         var confirm by remember { mutableStateOf<Task?>(null) }
-        var exportList by remember { mutableStateOf<List<File>>(emptyList()) }
+        var pick by remember { mutableStateOf<Pair<List<File>, Boolean>?>(null) }
         val snackbar = remember { SnackbarHostState() }
         val runningList = rememberLazyListState()
         val finishedList = rememberLazyListState()
@@ -211,12 +230,18 @@ class MainActivity : ComponentActivity() {
         val finished = tasks.filter { it.finished }
         val onOpen: (Task) -> Unit = { detailGid = it.gid }
         val onRemove: (Task) -> Unit = { confirm = it }
+        val withFile: (Task, Boolean) -> Unit = { task, saveCopy ->
+            val found = files(task)
+            when {
+                found.isEmpty() -> snack("文件已不存在")
+                found.size > 1 -> pick = found to saveCopy
+                saveCopy -> export(found.first())
+                else -> openFile(found.first())
+            }
+        }
         val onAction: (Task) -> Unit = { task ->
             when (task.status) {
-                "complete" -> {
-                    val found = files(task)
-                    when (found.size) { 0 -> snack("文件已不存在"); 1 -> export(found.first()); else -> exportList = found }
-                }
+                "complete" -> withFile(task, false)
                 "error" -> detailGid = task.gid
                 "paused" -> startOp(DownloadService.RESUME, task.gid)
                 else -> startOp(DownloadService.PAUSE, task.gid)
@@ -262,18 +287,34 @@ class MainActivity : ComponentActivity() {
 
         if (showInput) AddSheet { showInput = false }
         tasks.firstOrNull { it.gid == detailGid }?.let { task ->
-            DetailSheet(task, onDismiss = { detailGid = null }, onAction = onAction, onRemove = onRemove)
+            DetailSheet(task, onDismiss = { detailGid = null }, onAction = onAction, onRemove = onRemove, onSaveCopy = { withFile(it, true) })
         }
         confirm?.let { task ->
             val record = task.finished || task.status == "error"
+            // Partial data of a cancelled download is useless, so it always goes; finished files are kept unless asked.
+            var alsoFiles by remember(task.gid) { mutableStateOf(task.status == "error") }
             AlertDialog(
                 onDismissRequest = { confirm = null },
                 icon = { Icon(Glyph.Delete, null) },
                 title = { Text(if (record) "移除任务记录？" else "取消这个下载？") },
-                text = { Text("「${task.name}」\n已经保存到手机上的文件不会被删除。") },
+                text = {
+                    Column {
+                        Text("「${task.name}」", maxLines = 3, overflow = TextOverflow.Ellipsis)
+                        Spacer(Modifier.height(8.dp))
+                        if (record) Row(
+                            Modifier.fillMaxWidth().clip(RoundedCornerShape(12.dp))
+                                .toggleable(value = alsoFiles, role = Role.Checkbox, onValueChange = { alsoFiles = it }),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Checkbox(checked = alsoFiles, onCheckedChange = null)
+                            Spacer(Modifier.width(8.dp))
+                            Text("同时删除手机上的文件")
+                        } else Text("已下载的部分会一并删除。", color = MaterialTheme.colorScheme.onSurfaceVariant)
+                    }
+                },
                 confirmButton = {
                     TextButton(onClick = {
-                        startOp(DownloadService.REMOVE, task.gid)
+                        startOp(DownloadService.REMOVE, task.gid, delete = !record || alsoFiles)
                         if (detailGid == task.gid) detailGid = null
                         confirm = null
                     }) { Text(if (record) "移除" else "取消下载", color = MaterialTheme.colorScheme.error) }
@@ -281,24 +322,29 @@ class MainActivity : ComponentActivity() {
                 dismissButton = { TextButton(onClick = { confirm = null }) { Text("返回") } },
             )
         }
-        if (exportList.isNotEmpty()) AlertDialog(
-            onDismissRequest = { exportList = emptyList() },
-            icon = { Icon(Glyph.SaveAlt, null) },
-            title = { Text("选择要导出的文件") },
-            text = {
-                LazyColumn(Modifier.heightIn(max = 360.dp)) {
-                    items(exportList) { file ->
-                        ListItem(
-                            headlineContent = { Text(file.name, maxLines = 2, overflow = TextOverflow.Ellipsis) },
-                            supportingContent = { Text(fmt(file.length())) },
-                            modifier = Modifier.clip(RoundedCornerShape(12.dp)).clickable { exportList = emptyList(); export(file) },
-                            colors = ListItemDefaults.colors(containerColor = Color.Transparent),
-                        )
+        pick?.let { (list, saveCopy) ->
+            AlertDialog(
+                onDismissRequest = { pick = null },
+                icon = { Icon(if (saveCopy) Glyph.SaveAlt else Glyph.Open, null) },
+                title = { Text(if (saveCopy) "选择要另存的文件" else "选择要打开的文件") },
+                text = {
+                    LazyColumn(Modifier.heightIn(max = 360.dp)) {
+                        items(list) { file ->
+                            ListItem(
+                                headlineContent = { Text(file.name, maxLines = 2, overflow = TextOverflow.Ellipsis) },
+                                supportingContent = { Text(fmt(file.length())) },
+                                modifier = Modifier.clip(RoundedCornerShape(12.dp)).clickable {
+                                    pick = null
+                                    if (saveCopy) export(file) else openFile(file)
+                                },
+                                colors = ListItemDefaults.colors(containerColor = Color.Transparent),
+                            )
+                        }
                     }
-                }
-            },
-            confirmButton = { TextButton(onClick = { exportList = emptyList() }) { Text("取消") } },
-        )
+                },
+                confirmButton = { TextButton(onClick = { pick = null }) { Text("取消") } },
+            )
+        }
     }
 
     @Composable
@@ -341,13 +387,13 @@ class MainActivity : ComponentActivity() {
             }
             if (items.isEmpty()) {
                 if (ready) item(key = "empty") {
-                    EmptyState(Glyph.Done, "还没有完成的下载", "下载完成后点「导出」\n即可保存到手机上的任意目录")
+                    EmptyState(Glyph.Done, "还没有完成的下载", "文件保存在「下载/轻流」目录\n完成后点按即可直接打开")
                 }
             } else {
                 items(items, key = { it.gid }) { FinishedRow(it, onOpen, onAction, onRemove, Modifier.animateItem()) }
                 item(key = "tip") {
                     Text(
-                        "长按可移除记录，不会删除文件",
+                        "长按可移除记录，可选择是否同时删除文件",
                         Modifier.fillMaxWidth().padding(top = 8.dp),
                         style = MaterialTheme.typography.labelMedium,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
@@ -427,7 +473,7 @@ class MainActivity : ComponentActivity() {
     }
 
     @Composable
-    private fun DetailSheet(task: Task, onDismiss: () -> Unit, onAction: (Task) -> Unit, onRemove: (Task) -> Unit) {
+    private fun DetailSheet(task: Task, onDismiss: () -> Unit, onAction: (Task) -> Unit, onRemove: (Task) -> Unit, onSaveCopy: (Task) -> Unit) {
         val c = MaterialTheme.colorScheme
         val tone = statusColor(task.status)
         val failed = task.status == "error"
@@ -492,6 +538,11 @@ class MainActivity : ComponentActivity() {
                         Text(actionLabel(task.status))
                     }
                 }
+                if (task.finished) TextButton(onClick = { onSaveCopy(task) }, modifier = Modifier.fillMaxWidth().padding(top = 8.dp)) {
+                    Icon(Glyph.SaveAlt, null, Modifier.size(18.dp))
+                    Spacer(Modifier.width(8.dp))
+                    Text("另存一份到其他位置")
+                }
             }
         }
     }
@@ -535,7 +586,7 @@ class MainActivity : ComponentActivity() {
                 InfoRow("版本", versionName)
                 InfoRow("下载引擎", "aria2 1.37.0 · OpenSSL")
                 InfoRow("并发", "同时 3 个任务，单任务最多 8 线程")
-                InfoRow("保存位置", downloadsPath)
+                InfoRow("保存位置", remember { engine.target().path })
                 InfoRow("隐私", "无账号、广告或埋点；RPC 只监听本机回环地址")
             }
         }
@@ -647,14 +698,14 @@ private fun statusIcon(status: String) = when (status) {
 
 private fun actionIcon(status: String) = when (status) {
     "paused" -> Glyph.Play
-    "complete" -> Glyph.SaveAlt
+    "complete" -> Glyph.Open
     "error" -> Glyph.Info
     else -> Glyph.Pause
 }
 
 private fun actionLabel(status: String) = when (status) {
     "paused" -> "继续"
-    "complete" -> "导出"
+    "complete" -> "打开"
     "error" -> "详情"
     else -> "暂停"
 }
@@ -881,7 +932,7 @@ private fun FinishedRow(task: Task, onOpen: (Task) -> Unit, onAction: (Task) -> 
                 color = c.onSurfaceVariant,
             )
         }
-        IconButton(onClick = { onAction(task) }) { Icon(Glyph.SaveAlt, "导出", tint = c.primary) }
+        IconButton(onClick = { onAction(task) }) { Icon(Glyph.Open, "打开", tint = c.primary) }
     }
 }
 

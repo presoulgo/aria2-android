@@ -1,0 +1,5 @@
+<paths>
+    <external-path name="shared" path="Download/"/>
+    <external-files-path name="app" path="Download/"/>
+    <files-path name="internal" path="downloads/"/>
+</paths>

@@ -26,6 +26,35 @@ final class Engine {
         session = new File(state, "session.txt");
         log = new File(state, "startup.log");
     }
+    /** Shared Download/轻流 folder, visible to file managers and kept after uninstall. */
+    @SuppressWarnings("deprecation")
+    static File publicDir() {
+        return new File(android.os.Environment.getExternalStoragePublicDirectory(android.os.Environment.DIRECTORY_DOWNLOADS), "轻流");
+    }
+    /** Folder for new downloads: the shared folder when writable (Android 11+, or 8–10 with storage permission), else app storage. */
+    File target() {
+        if (android.os.Build.VERSION.SDK_INT >= 30 || context.checkSelfPermission(android.Manifest.permission.WRITE_EXTERNAL_STORAGE)
+                == android.content.pm.PackageManager.PERMISSION_GRANTED) {
+            File dir = publicDir(), probe = new File(dir, "qingliu-probe.tmp");
+            try {
+                if ((dir.isDirectory() || dir.mkdirs()) && (probe.exists() || probe.createNewFile()) && probe.delete()) return dir;
+            } catch (IOException | SecurityException ignored) {}
+        }
+        return downloads;
+    }
+    /** The download root containing [file], or null when the file lies outside every root. */
+    File rootOf(File file) {
+        try {
+            String path = file.getCanonicalPath();
+            for (File r : new File[]{downloads, publicDir()}) {
+                File root = r.getCanonicalFile();
+                if (path.startsWith(root.getPath() + File.separator)) return root;
+            }
+        } catch (IOException ignored) {}
+        return null;
+    }
+    /** Shows saved history without starting aria2 when nothing is left to resume. */
+    boolean hasSession() { return session.length() > 0; }
     void start() throws Exception {
         if (process != null && process.isAlive()) return;
         if ((!state.mkdirs() && !state.isDirectory()) || (!downloads.mkdirs() && !downloads.isDirectory()))
