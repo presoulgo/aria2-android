@@ -53,6 +53,13 @@ final class Engine {
         } catch (IOException ignored) {}
         return null;
     }
+    /** Engine settings shared by the UI and the service: low-speed mode, its limit and file choice for BitTorrent. */
+    static android.content.SharedPreferences prefs(Context c) { return c.getSharedPreferences("engine", 0); }
+    /** aria2 value for max-overall-download-limit: the low-speed limit when that mode is on, else 0 (unlimited). */
+    static String limit(Context c) {
+        android.content.SharedPreferences p = prefs(c);
+        return p.getBoolean("turtle", false) ? p.getInt("turtleKiB", 1024) + "K" : "0";
+    }
     /** Shows saved history without starting aria2 when nothing is left to resume. */
     boolean hasSession() { return session.length() > 0; }
     void start() throws Exception {
@@ -88,6 +95,7 @@ final class Engine {
             "--save-session=" + session.getAbsolutePath(), "--save-session-interval=15", "--force-save=false",
             "--continue=true", "--max-concurrent-downloads=3", "--split=8",
             "--max-connection-per-server=8", "--min-split-size=4M", "--disk-cache=16M",
+            "--max-overall-download-limit=" + limit(context),
             "--file-allocation=none", "--seed-time=0", "--follow-torrent=false",
             "--dht-file-path=" + new File(state, "dht.dat"), "--dht-file-path6=" + new File(state,"dht6.dat"),
             "--bt-save-metadata=true", "--ca-certificate=" + ca.getAbsolutePath(), "--check-certificate=true",
