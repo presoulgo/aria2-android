@@ -18,7 +18,8 @@ export ANDROID_NDK_ROOT="$ndk" PATH="$llvm:$PATH"
 jobs="${JOBS:-$(nproc)}"
 (
   cd openssl
-  ./Configure android-arm64 -D__ANDROID_API__="$api" no-shared no-tests --prefix="$work/prefix" --libdir=lib
+  # Compile the legacy provider into libcrypto; Android has no external OpenSSL module to load.
+  ./Configure android-arm64 -D__ANDROID_API__="$api" no-shared no-module no-tests --prefix="$work/prefix" --libdir=lib
   make -j"$jobs" build_libs
   make install_dev
 )
@@ -33,6 +34,11 @@ export LDFLAGS="-static-libstdc++ -pie -Wl,--gc-sections -Wl,-z,max-page-size=16
 grep -q '^#define ENABLE_BITTORRENT 1' config.h
 grep -q '^#define HAVE_OPENSSL 1' config.h
 make -j"$jobs"
+# Inspect the unstripped executable, not just the OpenSSL static archive.
+if ! llvm-nm --defined-only src/aria2c | awk '$NF == "ossl_legacy_provider_init" { found=1 } END { exit !found }'; then
+  echo "OpenSSL legacy provider was not linked into aria2" >&2
+  exit 1
+fi
 install -D -m 755 src/aria2c "$root/app/src/main/jniLibs/arm64-v8a/libaria2c.so"
 bin="$root/app/src/main/jniLibs/arm64-v8a/libaria2c.so"
 llvm-strip --strip-unneeded "$bin"
