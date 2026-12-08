@@ -4,6 +4,7 @@ package dev.presoul.streamline
 
 import android.Manifest
 import android.content.ActivityNotFoundException
+import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Intent
 import android.content.pm.PackageManager
@@ -209,6 +210,11 @@ class MainActivity : ComponentActivity() {
         try { startActivity(Intent(Intent.ACTION_VIEW).setDataAndType(uri, mime).addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)) }
         catch (_: ActivityNotFoundException) { snack("没有可以打开此文件的应用") }
     }
+    private fun copyText(text: String) {
+        getSystemService(ClipboardManager::class.java)?.setPrimaryClip(ClipData.newPlainText("链接", text))
+        // Android 13+ shows its own confirmation.
+        if (Build.VERSION.SDK_INT < 33) snack("链接已复制")
+    }
     private fun clipboardText(): String =
         getSystemService(ClipboardManager::class.java)?.primaryClip?.takeIf { it.itemCount > 0 }
             ?.getItemAt(0)?.coerceToText(this)?.toString().orEmpty()
@@ -242,7 +248,7 @@ class MainActivity : ComponentActivity() {
         val onAction: (Task) -> Unit = { task ->
             when (task.status) {
                 "complete" -> withFile(task, false)
-                "error" -> detailGid = task.gid
+                "error" -> if (task.source.isNotEmpty()) startOp(DownloadService.RETRY, task.gid) else detailGid = task.gid
                 "paused" -> startOp(DownloadService.RESUME, task.gid)
                 else -> startOp(DownloadService.PAUSE, task.gid)
             }
@@ -511,6 +517,11 @@ class MainActivity : ComponentActivity() {
                     if (task.status == "active") InfoRow("速度", "${fmt(task.speed)}/s")
                     if (task.paths.size > 1) InfoRow("文件", "${task.paths.size} 个")
                     InfoRow("任务 ID", task.gid)
+                    if (task.source.isNotEmpty()) Row(Modifier.fillMaxWidth().padding(start = 16.dp, end = 4.dp), verticalAlignment = Alignment.CenterVertically) {
+                        Text("来源", Modifier.width(84.dp), style = MaterialTheme.typography.bodyMedium, color = c.onSurfaceVariant)
+                        Text(task.source, Modifier.weight(1f), style = MaterialTheme.typography.bodyMedium, maxLines = 1, overflow = TextOverflow.Ellipsis, textAlign = TextAlign.End)
+                        IconButton(onClick = { copyText(task.source) }) { Icon(Glyph.Copy, "复制链接", Modifier.size(18.dp)) }
+                    }
                 }
                 if (failed) {
                     Spacer(Modifier.height(12.dp))
@@ -532,7 +543,7 @@ class MainActivity : ComponentActivity() {
                         Spacer(Modifier.width(8.dp))
                         Text(if (task.finished || failed) "移除记录" else "取消下载")
                     }
-                    if (!failed) Button(onClick = { onAction(task) }, modifier = Modifier.weight(1f).height(48.dp)) {
+                    if (!failed || task.source.isNotEmpty()) Button(onClick = { onAction(task) }, modifier = Modifier.weight(1f).height(48.dp)) {
                         Icon(actionIcon(task.status), null, Modifier.size(18.dp))
                         Spacer(Modifier.width(8.dp))
                         Text(actionLabel(task.status))
@@ -699,14 +710,14 @@ private fun statusIcon(status: String) = when (status) {
 private fun actionIcon(status: String) = when (status) {
     "paused" -> Glyph.Play
     "complete" -> Glyph.Open
-    "error" -> Glyph.Info
+    "error" -> Glyph.Refresh
     else -> Glyph.Pause
 }
 
 private fun actionLabel(status: String) = when (status) {
     "paused" -> "继续"
     "complete" -> "打开"
-    "error" -> "详情"
+    "error" -> "重试"
     else -> "暂停"
 }
 

@@ -14,14 +14,14 @@ import java.util.*;
 import java.util.concurrent.*;
 
 public final class DownloadService extends Service {
-    static final String INSPECT="inspect", ADD="add", TORRENT="torrent", PAUSE="pause", RESUME="resume", REMOVE="remove";
+    static final String INSPECT="inspect", ADD="add", TORRENT="torrent", PAUSE="pause", RESUME="resume", REMOVE="remove", RETRY="retry";
     static volatile String snapshot="[]", notice="";
     static volatile long noticeId;
     static volatile boolean running, uiVisible;
     private static final ScheduledThreadPoolExecutor WORKER = new ScheduledThreadPoolExecutor(1);
     private static final int NOTIFICATION=214;
     private static final String CHANNEL="transfers", RESULT="results";
-    private static final String[] KEYS={"gid","status","totalLength","completedLength","downloadSpeed","uploadSpeed","files","bittorrent","errorMessage","followedBy","following"};
+    private static final String[] KEYS={"gid","status","totalLength","completedLength","downloadSpeed","uploadSpeed","files","bittorrent","errorMessage","followedBy","following","infoHash","dir"};
     private final Handler main=new Handler(Looper.getMainLooper());
     private final LinkedHashMap<String,JSONObject> history=new LinkedHashMap<>();
     private Engine engine;
@@ -102,6 +102,20 @@ public final class DownloadService extends Service {
                             break;
                         case PAUSE: engine.rpc("aria2.forcePause",value); break;
                         case RESUME: engine.rpc("aria2.unpause",value); break;
+                        case RETRY:
+                            JSONObject old=history.get(value);
+                            String source=old==null?"":old.optString("source"), dir=old==null?"":old.optString("dir");
+                            if (source.isEmpty()) throw new IOException("缺少原始链接，无法重试");
+                            // Same folder lets aria2 continue from the partial file and its .aria2 control file.
+                            JSONObject again=new JSONObject().put("dir",!dir.isEmpty() && engine.rootOf(new File(dir,"x"))!=null?dir:engine.target().getAbsolutePath());
+                            if (source.startsWith("magnet:")) {
+                                String trackers=new TrackerStore(this).effective();
+                                if (!trackers.isEmpty()) again.put("bt-tracker",trackers);
+                            }
+                            engine.rpc("aria2.addUri",new JSONArray().put(source),again);
+                            history.remove(value);
+                            persist();
+                            break;
                         case REMOVE:
                             JSONObject status=(JSONObject)engine.rpc("aria2.tellStatus",value,new JSONArray().put("files"));
                             engine.rpc("aria2.forceRemove",value);
@@ -199,7 +213,18 @@ public final class DownloadService extends Service {
           .put("name",name.isEmpty()?"正在获取文件信息":name).put("total",raw.optLong("totalLength"))
           .put("done",raw.optLong("completedLength")).put("speed",raw.optLong("downloadSpeed"))
           .put("error",raw.optString("errorMessage").replaceAll("(?i)(?:https?|magnet):\\S+","[链接]"))
-          .put("paths",finished?paths(files,true):new JSONArray());
+          .put("paths",finished?paths(files,true):new JSONArray())
+          .put("source",finished?source(raw,name):"").put("dir",finished?raw.optString("dir"):"");
+    }
+    /** Link to download the task again: a magnet for BitTorrent, otherwise the first HTTP(S) URI. */
+    private static String source(JSONObject raw,String name) {
+        String hash=raw.optString("infoHash");
+        if(!hash.isEmpty()) return "magnet:?xt=urn:btih:"+hash+(name.isEmpty()||name.startsWith("[METADATA]")?"":"&dn="+Uri.encode(name));
+        JSONArray files=raw.optJSONArray("files");
+        JSONObject first=files==null?null:files.optJSONObject(0);
+        JSONArray uris=first==null?null:first.optJSONArray("uris");
+        JSONObject uri=uris==null?null:uris.optJSONObject(0);
+        return uri==null?"":uri.optString("uri");
     }
     private static JSONArray paths(JSONArray files,boolean selectedOnly) {
         JSONArray paths=new JSONArray();

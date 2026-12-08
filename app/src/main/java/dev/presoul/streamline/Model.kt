@@ -13,6 +13,8 @@ data class Task(
     val speed: Long,
     val error: String,
     val paths: List<String>,
+    /** Original link (magnet for BitTorrent) of a finished task, used for retry and copy. */
+    val source: String = "",
 ) {
     val finished get() = status == "complete"
     val progress: Float
@@ -34,6 +36,7 @@ fun parseTasks(json: String): List<Task> = runCatching {
             o.optString("gid"), o.optString("status"), o.optString("name"),
             o.optLong("total"), o.optLong("done"), o.optLong("speed"), o.optString("error"),
             if (p == null) emptyList() else (0 until p.length()).map { p.getString(it) },
+            o.optString("source"),
         )
     }.distinctBy { it.gid }
 }.getOrDefault(emptyList())
