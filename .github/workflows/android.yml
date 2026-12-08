@@ -48,7 +48,11 @@ jobs:
         run: ANDROID_NDK_HOME="$ANDROID_HOME/ndk/28.2.13676358" bash scripts/build-engine.sh
       - name: Assemble and verify APK
         run: |
-          gradle --no-daemon :app:assembleDebug :app:lintDebug
+          # Logs need sign-in to read; surface the first errors as annotations, which anyone can see.
+          gradle --no-daemon :app:assembleDebug :app:lintDebug 2>&1 | tee build.log || {
+            { grep -E '^e: |: error: |: Error: ' build.log || grep -A3 'What went wrong' build.log; } | head -10 | sed 's/%/%25/g; s/^/::error::/'
+            exit 1
+          }
           apk=app/build/outputs/apk/debug/app-debug.apk
           "$ANDROID_HOME/build-tools/36.0.0/apksigner" verify "$apk"
           unzip -l "$apk" | grep 'lib/arm64-v8a/libaria2c.so'
