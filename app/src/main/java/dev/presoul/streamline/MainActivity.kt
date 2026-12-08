@@ -1,46 +1,99 @@
+@file:OptIn(ExperimentalMaterial3Api::class, ExperimentalFoundationApi::class)
+
 package dev.presoul.streamline
 
 import android.Manifest
+import android.content.ClipboardManager
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.content.res.Configuration
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
-import android.widget.Toast
 import androidx.activity.ComponentActivity
+import androidx.activity.SystemBarStyle
+import androidx.activity.compose.BackHandler
 import androidx.activity.compose.setContent
+import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
-import androidx.compose.foundation.*
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.Crossfade
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.scaleIn
+import androidx.compose.animation.scaleOut
+import androidx.compose.foundation.Canvas
+import androidx.compose.foundation.ExperimentalFoundationApi
+import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.selection.toggleable
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.selection.SelectionContainer
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.Path
+import androidx.compose.ui.graphics.StrokeCap
+import androidx.compose.ui.graphics.StrokeJoin
+import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
-import kotlinx.coroutines.*
-import org.json.JSONArray
-import org.json.JSONObject
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import java.io.File
 import java.text.DateFormat
 import java.util.Date
 
 class MainActivity : ComponentActivity() {
     private val io = CoroutineScope(SupervisorJob() + Dispatchers.IO)
-    private var transferData by mutableStateOf("[]")
+    private val messages = Channel<String>(Channel.BUFFERED)
+    private var tasks by mutableStateOf<List<Task>>(emptyList())
+    private val speedHistory = mutableStateListOf<Long>()
+    private var ready by mutableStateOf(false)
     private var showInput by mutableStateOf(false)
     private var input by mutableStateOf("")
     private var uiStarted by mutableStateOf(false)
+    private var themeMode by mutableIntStateOf(0)
+    private var dynamicColor by mutableStateOf(false)
+    private var pureBlack by mutableStateOf(false)
+    private var seenNotice = 0L
     private var exporting: String? = null
     private lateinit var trackers: TrackerStore
+    private val ui by lazy { getSharedPreferences("ui", 0) }
+    private val downloadsPath by lazy { Engine(this).downloads.path }
+    @Suppress("DEPRECATION")
+    private val versionName by lazy { runCatching { packageManager.getPackageInfo(packageName, 0).versionName }.getOrNull() ?: "" }
+
     private val picker = registerForActivityResult(ActivityResultContracts.OpenDocument()) {
-        it?.let { startOp(DownloadService.TORRENT, uri = it); askNotifications() }
+        it?.let { showInput = false; startOp(DownloadService.TORRENT, uri = it); askNotifications() }
     }
     private val exporter = registerForActivityResult(ActivityResultContracts.CreateDocument("application/octet-stream")) { uri ->
         val path = exporting
@@ -51,222 +104,841 @@ class MainActivity : ComponentActivity() {
                     requireNotNull(contentResolver.openOutputStream(uri, "w")).use { from.copyTo(it, 128 * 1024) }
                 }
             }.isSuccess
-            withContext(Dispatchers.Main) { toast(if (done) "文件已导出" else "导出失败，请检查空间或目标位置") }
+            snack(if (done) "文件已导出" else "导出失败，请检查空间或目标位置")
         }
     }
     private val notifications = registerForActivityResult(ActivityResultContracts.RequestPermission()) {}
+
     override fun onCreate(state: Bundle?) {
         super.onCreate(state)
         exporting = state?.getString("exporting")
+        seenNotice = state?.getLong("notice") ?: 0L
+        themeMode = ui.getInt("theme", 0)
+        dynamicColor = ui.getBoolean("dynamic", false)
+        pureBlack = ui.getBoolean("black", false)
+        val systemDark = (resources.configuration.uiMode and Configuration.UI_MODE_NIGHT_MASK) == Configuration.UI_MODE_NIGHT_YES
+        applyBars(when (themeMode) { 1 -> false; 2 -> true; else -> systemDark })
         trackers = TrackerStore(this)
         TrackerWorker.schedule(this)
         io.launch { trackers.refresh(false) }
         if (state == null) accept(intent)
         setContent {
-            val preferences = getSharedPreferences("ui",0)
-            var dynamic by remember { mutableStateOf(preferences.getBoolean("dynamic",false)) }
-            var black by remember { mutableStateOf(preferences.getBoolean("black",false)) }
-            val colors = if (dynamic && Build.VERSION.SDK_INT >= 31) dynamicDarkColorScheme(this)
-                else darkColorScheme(primary=Color(0xff58e2c1),onPrimary=Color(0xff092c25),
-                    background=Color(0xff101820),surface=Color(0xff15202a),surfaceVariant=Color(0xff1b2933),
-                    onSurface=Color(0xffedf8fa),onSurfaceVariant=Color(0xffa8bcc2))
-            MaterialTheme(colorScheme=if(black)colors.copy(background=Color.Black,surface=Color.Black) else colors) {
-                LaunchedEffect(uiStarted) {
-                    if (!uiStarted) return@LaunchedEffect
-                    var lastNotice=0L
-                    while (true) {
-                        transferData=DownloadService.snapshot
-                        if(lastNotice!=DownloadService.noticeId){
-                            lastNotice=DownloadService.noticeId
-                            if(lastNotice!=0L)toast(DownloadService.notice)
-                        }
-                        delay(1000)
-                    }
-                }
-                Home(dynamic,black,{ dynamic=it; preferences.edit().putBoolean("dynamic",it).apply() },
-                    { black=it; preferences.edit().putBoolean("black",it).apply() })
+            val dark = isDark(themeMode)
+            LaunchedEffect(dark) { applyBars(dark) }
+            QingliuTheme(dark, dynamicColor, pureBlack) {
+                LaunchedEffect(uiStarted) { if (uiStarted) poll() }
+                Home()
             }
         }
     }
-    override fun onSaveInstanceState(outState: Bundle) { super.onSaveInstanceState(outState);outState.putString("exporting",exporting) }
-    override fun onStart() { super.onStart(); uiStarted=true;DownloadService.uiVisible=true; if(!DownloadService.running)startOp(DownloadService.INSPECT) }
-    override fun onStop() { uiStarted=false;DownloadService.uiVisible=false;super.onStop() }
-    override fun onDestroy() { io.cancel();super.onDestroy() }
-    override fun onNewIntent(intent: Intent) { super.onNewIntent(intent);setIntent(intent);accept(intent) }
+
+    override fun onSaveInstanceState(outState: Bundle) {
+        super.onSaveInstanceState(outState)
+        outState.putString("exporting", exporting)
+        outState.putLong("notice", seenNotice)
+    }
+    override fun onStart() {
+        super.onStart()
+        uiStarted = true
+        DownloadService.uiVisible = true
+        if (!DownloadService.running) startOp(DownloadService.INSPECT)
+    }
+    override fun onStop() { uiStarted = false; DownloadService.uiVisible = false; super.onStop() }
+    override fun onDestroy() { io.cancel(); super.onDestroy() }
+    override fun onNewIntent(intent: Intent) { super.onNewIntent(intent); setIntent(intent); accept(intent) }
+
+    /** Mirrors the service snapshot into Compose state once a second while the UI is visible. */
+    private suspend fun poll() {
+        var last: String? = null
+        var tick = 0
+        while (true) {
+            val snapshot = DownloadService.snapshot
+            if (snapshot != last) { last = snapshot; tasks = parseTasks(snapshot) }
+            if (snapshot != "[]" || tick++ > 0) ready = true
+            speedHistory.add(tasks.sumOf { if (it.status == "active") it.speed else 0L })
+            if (speedHistory.size > 60) speedHistory.removeAt(0)
+            val id = DownloadService.noticeId
+            if (id != seenNotice) { seenNotice = id; if (id != 0L) snack(DownloadService.notice) }
+            delay(1000)
+        }
+    }
+
+    private fun applyBars(dark: Boolean) {
+        val style = SystemBarStyle.auto(android.graphics.Color.TRANSPARENT, android.graphics.Color.TRANSPARENT) { dark }
+        enableEdgeToEdge(style, style)
+    }
     private fun accept(i: Intent?) {
-        val value=when(i?.action){Intent.ACTION_VIEW->i.dataString;Intent.ACTION_SEND->i.getStringExtra(Intent.EXTRA_TEXT);else->null}
-        if (!value.isNullOrBlank()) { input=value.trim();showInput=true }
+        val value = when (i?.action) { Intent.ACTION_VIEW -> i.dataString; Intent.ACTION_SEND -> i.getStringExtra(Intent.EXTRA_TEXT); else -> null }
+        if (!value.isNullOrBlank()) { input = value.trim(); showInput = true }
     }
-    private fun startOp(op:String,value:String?=null,uri:Uri?=null) {
-        val i=Intent(this,DownloadService::class.java).setAction(op)
-        value?.let { i.putExtra("value",it) }
+    private fun startOp(op: String, value: String? = null, uri: Uri? = null) {
+        val i = Intent(this, DownloadService::class.java).setAction(op)
+        value?.let { i.putExtra("value", it) }
         uri?.let { i.setData(it).addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION) }
-        try { startForegroundService(i) } catch(_:RuntimeException){toast("暂时无法启动下载服务")}
+        try { startForegroundService(i) } catch (_: RuntimeException) { snack("暂时无法启动下载服务") }
     }
-    private fun askNotifications(){
-        val p=getPreferences(0)
-        if(Build.VERSION.SDK_INT>=33 && checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS)!=PackageManager.PERMISSION_GRANTED && !p.getBoolean("asked",false)){
-            p.edit().putBoolean("asked",true).apply()
+    private fun askNotifications() {
+        val p = getPreferences(0)
+        if (Build.VERSION.SDK_INT >= 33 && checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED && !p.getBoolean("asked", false)) {
+            p.edit().putBoolean("asked", true).apply()
             notifications.launch(Manifest.permission.POST_NOTIFICATIONS)
         }
     }
-    private fun toast(s:String){ if(s.isNotBlank())Toast.makeText(this,s,Toast.LENGTH_LONG).show() }
-    private fun paths(task:JSONObject):List<File>{
-        val source=task.optJSONArray("paths")?:return emptyList()
-        return runCatching {
-            val prefix=Engine(this).downloads.canonicalPath+File.separator
-            (0 until source.length()).map { File(source.getString(it)).canonicalFile }.filter{it.path.startsWith(prefix)&&it.isFile}
-        }.getOrDefault(emptyList())
-    }
-    private fun export(file:File){ exporting=file.path;exporter.launch(file.name) }
+    private fun snack(text: String) { if (text.isNotBlank()) messages.trySend(text) }
+    private fun files(task: Task): List<File> = runCatching {
+        val prefix = Engine(this).downloads.canonicalPath + File.separator
+        task.paths.map { File(it).canonicalFile }.filter { it.path.startsWith(prefix) && it.isFile }
+    }.getOrDefault(emptyList())
+    private fun export(file: File) { exporting = file.path; exporter.launch(file.name) }
+    private fun clipboardText(): String =
+        getSystemService(ClipboardManager::class.java)?.primaryClip?.takeIf { it.itemCount > 0 }
+            ?.getItemAt(0)?.coerceToText(this)?.toString().orEmpty()
 
-    @OptIn(ExperimentalMaterial3Api::class)
-    @Composable private fun Home(dynamic:Boolean,black:Boolean,onDynamic:(Boolean)->Unit,onBlack:(Boolean)->Unit){
-        var tab by remember { mutableIntStateOf(0) }
-        var detail by remember { mutableStateOf<JSONObject?>(null) }
-        var confirm by remember { mutableStateOf<JSONObject?>(null) }
+    @Composable
+    private fun Home() {
+        var tab by rememberSaveable { mutableIntStateOf(0) }
+        var detailGid by rememberSaveable { mutableStateOf<String?>(null) }
+        var confirm by remember { mutableStateOf<Task?>(null) }
         var exportList by remember { mutableStateOf<List<File>>(emptyList()) }
-        val tasks=remember(transferData){
-            runCatching{val a=JSONArray(transferData);(0 until a.length()).map{a.getJSONObject(it)}}.getOrDefault(emptyList())
-        }
-        val complete=tasks.count{it.optString("status")=="complete"}
-        val speed=tasks.sumOf{it.optLong("speed")}
-        val downloadCount=tasks.count{it.optString("status") in listOf("active","waiting")}
-        Scaffold(containerColor=MaterialTheme.colorScheme.background,bottomBar={
-            NavigationBar {
-                listOf("任务","已完成","设置").forEachIndexed { index,title ->
-                    NavigationBarItem(selected=tab==index,onClick={tab=index},icon={Text(listOf("↓","✓","⚙")[index],fontSize=21.sp)},label={Text(title)})
+        val snackbar = remember { SnackbarHostState() }
+        val runningList = rememberLazyListState()
+        val finishedList = rememberLazyListState()
+        val fabExpanded by remember { derivedStateOf { runningList.firstVisibleItemIndex < 2 } }
+        LaunchedEffect(Unit) { for (m in messages) snackbar.showSnackbar(m, withDismissAction = true) }
+        BackHandler(tab != 0) { tab = 0 }
+
+        val running = tasks.filter { !it.finished }
+        val finished = tasks.filter { it.finished }
+        val onOpen: (Task) -> Unit = { detailGid = it.gid }
+        val onRemove: (Task) -> Unit = { confirm = it }
+        val onAction: (Task) -> Unit = { task ->
+            when (task.status) {
+                "complete" -> {
+                    val found = files(task)
+                    when (found.size) { 0 -> snack("文件已不存在"); 1 -> export(found.first()); else -> exportList = found }
                 }
-            }
-        }) { insets ->
-            Column(Modifier.fillMaxSize().padding(insets).padding(horizontal=20.dp)) {
-                Spacer(Modifier.height(15.dp))
-                Text("Q I N G L I U   /   D O W N L O A D S",style=MaterialTheme.typography.labelSmall,color=MaterialTheme.colorScheme.primary)
-                Text(if(tab==2)"设置" else "轻流下载",style=MaterialTheme.typography.displaySmall,fontWeight=FontWeight.Bold)
-                Text(if(tab==2)"Tracker 与外观" else "$downloadCount 个下载中  ·  $complete 个完成"+if(speed>0)"  ·  ↓ ${DownloadService.size(speed)}/s" else "",
-                    style=MaterialTheme.typography.bodyMedium,color=MaterialTheme.colorScheme.onSurfaceVariant)
-                Spacer(Modifier.height(18.dp))
-                if(tab==2) TrackerSettings(dynamic,black,onDynamic,onBlack)
-                else {
-                    if(tab==0) {
-                        Row(horizontalArrangement=Arrangement.spacedBy(8.dp)){
-                            Button(onClick={input="";showInput=true},modifier=Modifier.weight(1f)){Text("＋  添加链接")}
-                            FilledTonalButton(onClick={picker.launch(arrayOf("*/*"))}){Text("导入种子")}
-                        }
-                        Spacer(Modifier.height(14.dp))
-                    }
-                    val shown=tasks.filter{(it.optString("status")=="complete")== (tab==1)}
-                    if(shown.isEmpty()) Box(Modifier.fillMaxSize(),contentAlignment=Alignment.Center){
-                        Text(if(tab==0)"暂无任务，可以添加链接或种子" else "完成的下载会出现在这里",color=MaterialTheme.colorScheme.onSurfaceVariant)
-                    }
-                    else LazyColumn(verticalArrangement=Arrangement.spacedBy(9.dp),contentPadding=PaddingValues(bottom=16.dp)){
-                        items(shown,key={it.optString("gid")}){ task ->
-                            TaskCard(task,{detail=task},{confirm=task}){
-                                when(task.optString("status")){
-                                    "complete" -> { val found=paths(task); when(found.size){0->toast("文件已不存在");1->export(found.first());else->exportList=found} }
-                                    "error"->detail=task
-                                    "paused"->startOp(DownloadService.RESUME,task.optString("gid"))
-                                    else->startOp(DownloadService.PAUSE,task.optString("gid"))
-                                }
-                            }
-                        }
-                    }
-                }
+                "error" -> detailGid = task.gid
+                "paused" -> startOp(DownloadService.RESUME, task.gid)
+                else -> startOp(DownloadService.PAUSE, task.gid)
             }
         }
-        if(showInput) AlertDialog(onDismissRequest={showInput=false},title={Text("添加链接")},text={
-            OutlinedTextField(input,{input=it},placeholder={Text("https://… 或 magnet:…")},singleLine=true)
-        },confirmButton={
-            TextButton(onClick={
-                val value=input.trim()
-                if(listOf("http://","https://","magnet:?").none{value.startsWith(it,true)})toast("仅支持 HTTP(S) 或磁力链接")
-                else {showInput=false;startOp(DownloadService.ADD,value);askNotifications()}
-            }){Text("开始下载")}
-        },dismissButton={TextButton(onClick={showInput=false}){Text("取消")}})
-        detail?.let { task ->
-            AlertDialog(onDismissRequest={detail=null},title={Text(task.optString("name"))},
-                text={Text(task.optString("error").ifBlank { "${DownloadService.size(task.optLong("done"))} / ${DownloadService.size(task.optLong("total"))}" })},
-                confirmButton={TextButton(onClick={detail=null}){Text("关闭")}})
+
+        Scaffold(
+            containerColor = MaterialTheme.colorScheme.background,
+            snackbarHost = { SnackbarHost(snackbar) },
+            floatingActionButton = {
+                AnimatedVisibility(visible = tab == 0, enter = scaleIn() + fadeIn(), exit = scaleOut() + fadeOut()) {
+                    ExtendedFloatingActionButton(
+                        text = { Text("新建下载") },
+                        icon = { Icon(Glyph.Add, null) },
+                        onClick = { input = ""; showInput = true },
+                        expanded = fabExpanded,
+                    )
+                }
+            },
+            bottomBar = {
+                NavigationBar(containerColor = MaterialTheme.colorScheme.surfaceContainer) {
+                    val busy = running.count { it.status == "active" || it.status == "waiting" }
+                    listOf(Triple("下载", Glyph.Download, busy), Triple("已完成", Glyph.Done, 0), Triple("设置", Glyph.Settings, 0))
+                        .forEachIndexed { i, (label, icon, badge) ->
+                            NavigationBarItem(
+                                selected = tab == i,
+                                onClick = { tab = i },
+                                icon = { BadgedBox(badge = { if (badge > 0) Badge { Text("$badge") } }) { Icon(icon, null) } },
+                                label = { Text(label) },
+                            )
+                        }
+                }
+            },
+        ) { insets ->
+            Crossfade(targetState = tab, modifier = Modifier.padding(insets), label = "tab") { page ->
+                when (page) {
+                    0 -> RunningPage(running, runningList, onOpen, onAction, onRemove)
+                    1 -> FinishedPage(finished, finishedList, onOpen, onAction, onRemove)
+                    else -> SettingsPage()
+                }
+            }
+        }
+
+        if (showInput) AddSheet { showInput = false }
+        tasks.firstOrNull { it.gid == detailGid }?.let { task ->
+            DetailSheet(task, onDismiss = { detailGid = null }, onAction = onAction, onRemove = onRemove)
         }
         confirm?.let { task ->
-            AlertDialog(onDismissRequest={confirm=null},title={Text(if(task.optString("status") in listOf("complete","error"))"移除任务记录？" else "取消下载？")},
-                text={Text("这不会删除手机上的文件。")},dismissButton={TextButton(onClick={confirm=null}){Text("返回")}},
-                confirmButton={TextButton(onClick={startOp(DownloadService.REMOVE,task.optString("gid"));confirm=null}){Text("确认")}})
+            val record = task.finished || task.status == "error"
+            AlertDialog(
+                onDismissRequest = { confirm = null },
+                icon = { Icon(Glyph.Delete, null) },
+                title = { Text(if (record) "移除任务记录？" else "取消这个下载？") },
+                text = { Text("「${task.name}」\n已经保存到手机上的文件不会被删除。") },
+                confirmButton = {
+                    TextButton(onClick = {
+                        startOp(DownloadService.REMOVE, task.gid)
+                        if (detailGid == task.gid) detailGid = null
+                        confirm = null
+                    }) { Text(if (record) "移除" else "取消下载", color = MaterialTheme.colorScheme.error) }
+                },
+                dismissButton = { TextButton(onClick = { confirm = null }) { Text("返回") } },
+            )
         }
-        if(exportList.isNotEmpty())AlertDialog(onDismissRequest={exportList=emptyList()},title={Text("选择要导出的文件")},
-            text={LazyColumn(Modifier.heightIn(max=360.dp)){items(exportList){file->TextButton(onClick={exportList=emptyList();export(file)}){Text(file.name)}}}},
-            confirmButton={TextButton(onClick={exportList=emptyList()}){Text("取消")}})
+        if (exportList.isNotEmpty()) AlertDialog(
+            onDismissRequest = { exportList = emptyList() },
+            icon = { Icon(Glyph.SaveAlt, null) },
+            title = { Text("选择要导出的文件") },
+            text = {
+                LazyColumn(Modifier.heightIn(max = 360.dp)) {
+                    items(exportList) { file ->
+                        ListItem(
+                            headlineContent = { Text(file.name, maxLines = 2, overflow = TextOverflow.Ellipsis) },
+                            supportingContent = { Text(fmt(file.length())) },
+                            modifier = Modifier.clip(RoundedCornerShape(12.dp)).clickable { exportList = emptyList(); export(file) },
+                            colors = ListItemDefaults.colors(containerColor = Color.Transparent),
+                        )
+                    }
+                }
+            },
+            confirmButton = { TextButton(onClick = { exportList = emptyList() }) { Text("取消") } },
+        )
     }
 
-    @OptIn(ExperimentalFoundationApi::class)
-    @Composable private fun TaskCard(task:JSONObject,detail:()->Unit,remove:()->Unit,action:()->Unit){
-        val done=task.optLong("done");val total=task.optLong("total");val status=task.optString("status")
-        val state=when(status){"active"->"下载中 · ${DownloadService.size(task.optLong("speed"))}/s";"waiting"->"排队中";"paused"->"已暂停";"complete"->"已完成";"error"->"失败";else->status}
-        Card(Modifier.fillMaxWidth().combinedClickable(onClick=detail,onLongClick=remove),shape=RoundedCornerShape(18.dp),
-              colors=CardDefaults.cardColors(containerColor=MaterialTheme.colorScheme.surfaceVariant)){
-            Column(Modifier.padding(horizontal=14.dp,vertical=10.dp)){
-                Row(verticalAlignment=Alignment.CenterVertically){
-                    Column(Modifier.weight(1f)) {
-                        Text(task.optString("name"),fontWeight=FontWeight.SemiBold,maxLines=2,overflow=TextOverflow.Ellipsis)
-                        Text("$state  ·  ${DownloadService.size(done)}"+if(total>done)" / ${DownloadService.size(total)}" else "",
-                            style=MaterialTheme.typography.bodySmall,color=MaterialTheme.colorScheme.onSurfaceVariant)
-                    }
-                    TextButton(onClick=action){Text(when(status){"paused"->"继续";"complete"->"导出";"error"->"详情";else->"暂停"})}
+    @Composable
+    private fun RunningPage(items: List<Task>, state: LazyListState, onOpen: (Task) -> Unit, onAction: (Task) -> Unit, onRemove: (Task) -> Unit) {
+        LazyColumn(
+            modifier = Modifier.fillMaxSize(),
+            state = state,
+            contentPadding = PaddingValues(start = 20.dp, top = 8.dp, end = 20.dp, bottom = 112.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp),
+        ) {
+            item(key = "header") {
+                PageHeader("轻流", if (items.isEmpty()) "基于 aria2 的轻量下载器" else "共 ${items.size} 个任务", brand = true)
+            }
+            item(key = "speed") {
+                SpeedCard(
+                    speedHistory,
+                    items.count { it.status == "active" },
+                    items.count { it.status == "waiting" },
+                    items.count { it.status == "paused" },
+                )
+            }
+            if (items.isEmpty()) {
+                if (ready) item(key = "empty") {
+                    EmptyState(Glyph.Download, "还没有下载任务", "点击「新建下载」粘贴链接\n或导入 .torrent 种子文件")
                 }
-                if(status!="error") LinearProgressIndicator(progress={if(status=="complete")1f else if(total>0)(done.toDouble()/total).coerceIn(0.0,1.0).toFloat() else 0f},modifier=Modifier.fillMaxWidth())
+            } else items(items, key = { it.gid }) { TaskCard(it, onOpen, onAction, onRemove, Modifier.animateItem()) }
+        }
+    }
+
+    @Composable
+    private fun FinishedPage(items: List<Task>, state: LazyListState, onOpen: (Task) -> Unit, onAction: (Task) -> Unit, onRemove: (Task) -> Unit) {
+        LazyColumn(
+            modifier = Modifier.fillMaxSize(),
+            state = state,
+            contentPadding = PaddingValues(start = 20.dp, top = 8.dp, end = 20.dp, bottom = 24.dp),
+            verticalArrangement = Arrangement.spacedBy(10.dp),
+        ) {
+            item(key = "header") {
+                PageHeader("已完成", if (items.isEmpty()) "完成的下载会出现在这里" else "${items.size} 个任务 · 共 ${fmt(items.sumOf { it.total })}")
+            }
+            if (items.isEmpty()) {
+                if (ready) item(key = "empty") {
+                    EmptyState(Glyph.Done, "还没有完成的下载", "下载完成后点「导出」\n即可保存到手机上的任意目录")
+                }
+            } else {
+                items(items, key = { it.gid }) { FinishedRow(it, onOpen, onAction, onRemove, Modifier.animateItem()) }
+                item(key = "tip") {
+                    Text(
+                        "长按可移除记录，不会删除文件",
+                        Modifier.fillMaxWidth().padding(top = 8.dp),
+                        style = MaterialTheme.typography.labelMedium,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        textAlign = TextAlign.Center,
+                    )
+                }
             }
         }
     }
 
-    @Composable private fun TrackerSettings(dynamic:Boolean,black:Boolean,onDynamic:(Boolean)->Unit,onBlack:(Boolean)->Unit){
+    @Composable
+    private fun AddSheet(onDismiss: () -> Unit) {
+        val sheet = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+        val scope = rememberCoroutineScope()
+        val links = remember(input) { input.split(Regex("\\s+")).filter { it.isNotEmpty() } }
+        val valid = links.filter { link -> listOf("http://", "https://", "magnet:?").any { link.startsWith(it, true) } }
+        val invalid = links.size - valid.size
+        val hint = when {
+            links.isEmpty() -> "点右侧按钮可粘贴剪贴板内容"
+            invalid > 0 -> "有 $invalid 个链接无法识别，仅支持 HTTP(S) 或磁力链接"
+            valid.size > 1 -> "已识别 ${valid.size} 个链接"
+            valid[0].startsWith("magnet:", true) -> "磁力链接 · 将自动附加 Tracker"
+            else -> "HTTP(S) 链接 · 最多 8 线程下载"
+        }
+        ModalBottomSheet(onDismissRequest = onDismiss, sheetState = sheet) {
+            Column(Modifier.fillMaxWidth().padding(start = 24.dp, end = 24.dp, bottom = 28.dp)) {
+                Text("新建下载", style = MaterialTheme.typography.headlineSmall, fontWeight = FontWeight.Bold)
+                Spacer(Modifier.height(4.dp))
+                Text(
+                    "支持 HTTP(S) 和磁力链接，多个链接每行一个",
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+                Spacer(Modifier.height(20.dp))
+                OutlinedTextField(
+                    value = input,
+                    onValueChange = { if (it.length <= 64_000) input = it },
+                    modifier = Modifier.fillMaxWidth(),
+                    label = { Text("下载链接") },
+                    placeholder = { Text("https://…\nmagnet:?xt=urn:btih:…") },
+                    trailingIcon = {
+                        if (input.isEmpty()) IconButton(onClick = { input = clipboardText().trim() }) { Icon(Glyph.Paste, "粘贴") }
+                        else IconButton(onClick = { input = "" }) { Icon(Glyph.Close, "清空") }
+                    },
+                    supportingText = { Text(hint) },
+                    isError = invalid > 0,
+                    minLines = 3,
+                    maxLines = 6,
+                    shape = RoundedCornerShape(16.dp),
+                )
+                Spacer(Modifier.height(12.dp))
+                Button(
+                    onClick = {
+                        valid.forEach { startOp(DownloadService.ADD, it) }
+                        askNotifications()
+                        scope.launch { sheet.hide() }.invokeOnCompletion { onDismiss() }
+                    },
+                    enabled = valid.isNotEmpty() && invalid == 0,
+                    modifier = Modifier.fillMaxWidth().height(52.dp),
+                ) {
+                    Icon(Glyph.Download, null, Modifier.size(20.dp))
+                    Spacer(Modifier.width(8.dp))
+                    Text(if (valid.size > 1) "开始下载 ${valid.size} 个任务" else "开始下载")
+                }
+                Row(Modifier.padding(vertical = 12.dp), verticalAlignment = Alignment.CenterVertically) {
+                    HorizontalDivider(Modifier.weight(1f))
+                    Text("或", Modifier.padding(horizontal = 12.dp), style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                    HorizontalDivider(Modifier.weight(1f))
+                }
+                OutlinedButton(onClick = { picker.launch(arrayOf("*/*")) }, modifier = Modifier.fillMaxWidth().height(52.dp)) {
+                    Icon(Glyph.Folder, null, Modifier.size(20.dp))
+                    Spacer(Modifier.width(8.dp))
+                    Text("导入 .torrent 种子文件")
+                }
+            }
+        }
+    }
+
+    @Composable
+    private fun DetailSheet(task: Task, onDismiss: () -> Unit, onAction: (Task) -> Unit, onRemove: (Task) -> Unit) {
+        val c = MaterialTheme.colorScheme
+        val tone = statusColor(task.status)
+        val failed = task.status == "error"
+        ModalBottomSheet(onDismissRequest = onDismiss, sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)) {
+            Column(Modifier.fillMaxWidth().verticalScroll(rememberScrollState()).padding(start = 24.dp, end = 24.dp, bottom = 28.dp)) {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    TaskBadge(task, 52.dp)
+                    Spacer(Modifier.width(16.dp))
+                    Column(Modifier.weight(1f)) {
+                        SelectionContainer { Text(task.name, style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold) }
+                        Spacer(Modifier.height(2.dp))
+                        Text(statusLabel(task.status), style = MaterialTheme.typography.labelLarge, color = tone)
+                    }
+                }
+                if (!task.finished && !failed) {
+                    Spacer(Modifier.height(20.dp))
+                    TaskProgress(task, tone, 8.dp)
+                    Spacer(Modifier.height(8.dp))
+                    Row {
+                        Text(
+                            if (task.total > 0) percent(task.progress) else "正在获取文件信息",
+                            style = MaterialTheme.typography.labelLarge.copy(fontFeatureSettings = "tnum"),
+                        )
+                        Spacer(Modifier.weight(1f))
+                        if (task.status == "active" && task.eta >= 0) Text(
+                            "剩余 ${duration(task.eta)}",
+                            style = MaterialTheme.typography.labelLarge,
+                            color = c.onSurfaceVariant,
+                        )
+                    }
+                }
+                Spacer(Modifier.height(20.dp))
+                Column(Modifier.fillMaxWidth().clip(RoundedCornerShape(20.dp)).background(c.surfaceContainerHigh).padding(vertical = 4.dp)) {
+                    InfoRow(if (task.finished) "大小" else "已下载", if (task.finished) fmt(task.total) else sizeText(task))
+                    if (task.status == "active") InfoRow("速度", "${fmt(task.speed)}/s")
+                    if (task.paths.size > 1) InfoRow("文件", "${task.paths.size} 个")
+                    InfoRow("任务 ID", task.gid)
+                }
+                if (failed) {
+                    Spacer(Modifier.height(12.dp))
+                    Text(
+                        task.error.ifBlank { "下载失败，原因未知" },
+                        Modifier.fillMaxWidth().clip(RoundedCornerShape(16.dp)).background(c.errorContainer).padding(16.dp),
+                        color = c.onErrorContainer,
+                        style = MaterialTheme.typography.bodyMedium,
+                    )
+                }
+                Spacer(Modifier.height(24.dp))
+                Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                    OutlinedButton(
+                        onClick = { onRemove(task) },
+                        modifier = Modifier.weight(1f).height(48.dp),
+                        colors = ButtonDefaults.outlinedButtonColors(contentColor = c.error),
+                    ) {
+                        Icon(Glyph.Delete, null, Modifier.size(18.dp))
+                        Spacer(Modifier.width(8.dp))
+                        Text(if (task.finished || failed) "移除记录" else "取消下载")
+                    }
+                    if (!failed) Button(onClick = { onAction(task) }, modifier = Modifier.weight(1f).height(48.dp)) {
+                        Icon(actionIcon(task.status), null, Modifier.size(18.dp))
+                        Spacer(Modifier.width(8.dp))
+                        Text(actionLabel(task.status))
+                    }
+                }
+            }
+        }
+    }
+
+    @Composable
+    private fun SettingsPage() {
+        val dark = isDark(themeMode)
+        Column(
+            Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(start = 20.dp, top = 8.dp, end = 20.dp, bottom = 24.dp),
+            verticalArrangement = Arrangement.spacedBy(20.dp),
+        ) {
+            PageHeader("设置", "外观、Tracker 与关于")
+            Section("外观") {
+                Column(Modifier.padding(16.dp)) {
+                    Text("主题模式", style = MaterialTheme.typography.bodyLarge)
+                    Spacer(Modifier.height(12.dp))
+                    SingleChoiceSegmentedButtonRow(Modifier.fillMaxWidth()) {
+                        listOf("跟随系统", "浅色", "深色").forEachIndexed { i, label ->
+                            SegmentedButton(
+                                selected = themeMode == i,
+                                onClick = { themeMode = i; ui.edit().putInt("theme", i).apply() },
+                                shape = SegmentedButtonDefaults.itemShape(i, 3),
+                                icon = {},
+                            ) { Text(label, maxLines = 1) }
+                        }
+                    }
+                }
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                    SectionDivider()
+                    SwitchRow("动态取色", "使用壁纸颜色作为主题色", dynamicColor) {
+                        dynamicColor = it; ui.edit().putBoolean("dynamic", it).apply()
+                    }
+                }
+                SectionDivider()
+                SwitchRow("纯黑背景", if (dark) "深色模式下使用纯黑，OLED 屏幕更省电" else "仅在深色模式下生效", pureBlack, enabled = dark) {
+                    pureBlack = it; ui.edit().putBoolean("black", it).apply()
+                }
+            }
+            Section("Tracker 订阅") { TrackerSettings() }
+            Section("关于") {
+                InfoRow("版本", versionName)
+                InfoRow("下载引擎", "aria2 1.37.0 · OpenSSL")
+                InfoRow("并发", "同时 3 个任务，单任务最多 8 线程")
+                InfoRow("保存位置", downloadsPath)
+                InfoRow("隐私", "无账号、广告或埋点；RPC 只监听本机回环地址")
+            }
+        }
+    }
+
+    @Composable
+    private fun TrackerSettings() {
         var manualMode by remember { mutableStateOf(trackers.manual().isNotEmpty()) }
-        var editing by remember { mutableStateOf(if(manualMode)trackers.manual().replace(',', '\n') else trackers.source()) }
+        var editing by remember { mutableStateOf(if (manualMode) trackers.manual().replace(',', '\n') else trackers.source()) }
         var revision by remember { mutableIntStateOf(0) }
-        val activeDescription=remember(revision){if(trackers.manual().isEmpty())trackers.source() else "手动列表"}
+        val active = remember(revision) { if (trackers.manual().isEmpty()) trackers.source() else "手动列表" }
         var cacheTime by remember { mutableLongStateOf(trackers.lastUpdate()) }
         var updating by remember { mutableStateOf(false) }
-        val scope=rememberCoroutineScope()
-        fun refresh(force:Boolean) {
-            updating=true
+        val scope = rememberCoroutineScope()
+        fun refresh(force: Boolean) {
+            updating = true
             scope.launch {
-                val ok=withContext(Dispatchers.IO){trackers.refresh(force)}
-                cacheTime=trackers.lastUpdate();updating=false
-                toast(if(ok)"Tracker 列表已更新" else "刷新失败；保留该源的旧列表（如有）")
+                val ok = withContext(Dispatchers.IO) { trackers.refresh(force) }
+                cacheTime = trackers.lastUpdate()
+                updating = false
+                snack(if (ok) "Tracker 列表已更新" else "刷新失败，已保留该源的旧列表（如有）")
             }
         }
-        Column(Modifier.fillMaxWidth().verticalScroll(rememberScrollState()),verticalArrangement=Arrangement.spacedBy(10.dp)){
-            Text("Tracker 订阅",style=MaterialTheme.typography.titleLarge)
-            Row(horizontalArrangement=Arrangement.spacedBy(8.dp)){
-                FilterChip(selected=!manualMode,onClick={manualMode=false;editing=trackers.source()},label={Text("订阅地址")})
-                FilterChip(selected=manualMode,onClick={manualMode=true;editing=trackers.manual().replace(',', '\n')},label={Text("手动列表")})
+        Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+            SingleChoiceSegmentedButtonRow(Modifier.fillMaxWidth()) {
+                SegmentedButton(
+                    selected = !manualMode,
+                    onClick = { manualMode = false; editing = trackers.source() },
+                    shape = SegmentedButtonDefaults.itemShape(0, 2),
+                ) { Text("订阅地址") }
+                SegmentedButton(
+                    selected = manualMode,
+                    onClick = { manualMode = true; editing = trackers.manual().replace(',', '\n') },
+                    shape = SegmentedButtonDefaults.itemShape(1, 2),
+                ) { Text("手动列表") }
             }
-            OutlinedTextField(editing,{if(it.length<=20000)editing=it},label={Text(if(manualMode)"Tracker 地址（每行一个）" else "HTTPS Tracker 列表地址")},
-                singleLine=!manualMode,minLines=if(manualMode)3 else 1,maxLines=if(manualMode)5 else 1,modifier=Modifier.fillMaxWidth())
-            Text("当前：$activeDescription"+if(trackers.manual().isEmpty())"\n上次成功：${if(cacheTime>0) DateFormat.getDateTimeInstance().format(Date(cacheTime)) else "尚无远程缓存"}" else "",
-                color=MaterialTheme.colorScheme.onSurfaceVariant,style=MaterialTheme.typography.bodySmall)
-            Row(horizontalArrangement=Arrangement.spacedBy(6.dp)){
-                Button(enabled=!updating,onClick={
-                    val value=editing.trim()
-                    if(manualMode){
-                        val list=TrackerList.normalize(value)
-                        if(list.isEmpty())toast("请输入有效的 UDP / HTTP(S) tracker 地址")
-                        else {trackers.setManual(list);revision++;toast("手动列表已保存")}
-                    } else if(!TrackerStore.validSource(value))toast("请输入有效的 HTTPS 列表地址")
-                    else {trackers.setSource(value);revision++;cacheTime=trackers.lastUpdate();refresh(true)}
-                }){Text("保存")}
-                OutlinedButton(enabled=!updating && activeDescription!="手动列表",onClick={refresh(true)}){Text("刷新")}
-                TextButton(enabled=!updating,onClick={
-                    manualMode=false;editing=TrackerList.DEFAULT_SOURCE;trackers.setSource(editing);revision++;cacheTime=trackers.lastUpdate();refresh(false)
-                }){Text("恢复默认")}
+            OutlinedTextField(
+                value = editing,
+                onValueChange = { if (it.length <= 20000) editing = it },
+                modifier = Modifier.fillMaxWidth(),
+                label = { Text(if (manualMode) "Tracker 地址（每行一个）" else "HTTPS 列表地址") },
+                singleLine = !manualMode,
+                minLines = if (manualMode) 4 else 1,
+                maxLines = if (manualMode) 8 else 1,
+                shape = RoundedCornerShape(16.dp),
+            )
+            Row {
+                Icon(Glyph.Info, null, Modifier.padding(top = 1.dp).size(16.dp), tint = MaterialTheme.colorScheme.onSurfaceVariant)
+                Spacer(Modifier.width(8.dp))
+                val updated = if (cacheTime > 0) DateFormat.getDateTimeInstance().format(Date(cacheTime)) else "尚无远程缓存"
+                Text(
+                    "正在使用：$active" + if (active != "手动列表") "\n上次更新：$updated" else "",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
             }
-            Text("只用于新添加的磁力任务。自定义源不可用时，不会切回默认源。",style=MaterialTheme.typography.bodySmall,color=MaterialTheme.colorScheme.onSurfaceVariant)
-            HorizontalDivider()
-            if(Build.VERSION.SDK_INT>=31) Row(Modifier.fillMaxWidth(),horizontalArrangement=Arrangement.SpaceBetween,verticalAlignment=Alignment.CenterVertically){
-                Text("壁纸动态取色");Switch(dynamic,onDynamic)
+            Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                Button(
+                    enabled = !updating,
+                    modifier = Modifier.weight(1f),
+                    onClick = {
+                        val value = editing.trim()
+                        if (manualMode) {
+                            val list = TrackerList.normalize(value)
+                            if (list.isEmpty()) snack("请输入有效的 UDP / HTTP(S) Tracker 地址")
+                            else { trackers.setManual(list); revision++; snack("手动列表已保存") }
+                        } else if (!TrackerStore.validSource(value)) snack("请输入有效的 HTTPS 列表地址")
+                        else { trackers.setSource(value); revision++; cacheTime = trackers.lastUpdate(); refresh(true) }
+                    },
+                ) { Text("保存") }
+                FilledTonalButton(
+                    enabled = !updating && active != "手动列表",
+                    modifier = Modifier.weight(1f),
+                    onClick = { refresh(true) },
+                ) {
+                    if (updating) CircularProgressIndicator(modifier = Modifier.size(16.dp), strokeWidth = 2.dp)
+                    else Icon(Glyph.Refresh, null, Modifier.size(18.dp))
+                    Spacer(Modifier.width(8.dp))
+                    Text("立即刷新")
+                }
             }
-            Row(Modifier.fillMaxWidth(),horizontalArrangement=Arrangement.SpaceBetween,verticalAlignment=Alignment.CenterVertically){
-                Text("纯黑背景");Switch(black,onBlack)
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Text(
+                    "只作用于新添加的磁力任务；自定义源不可用时不会切回默认源。",
+                    Modifier.weight(1f),
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+                TextButton(enabled = !updating, onClick = {
+                    manualMode = false
+                    editing = TrackerList.DEFAULT_SOURCE
+                    trackers.setSource(editing)
+                    revision++
+                    cacheTime = trackers.lastUpdate()
+                    refresh(false)
+                }) { Text("恢复默认") }
             }
         }
+    }
+}
+
+private fun statusIcon(status: String) = when (status) {
+    "active" -> Glyph.Download
+    "waiting" -> Glyph.Schedule
+    "paused" -> Glyph.Pause
+    "error" -> Glyph.Error
+    else -> Glyph.Done
+}
+
+private fun actionIcon(status: String) = when (status) {
+    "paused" -> Glyph.Play
+    "complete" -> Glyph.SaveAlt
+    "error" -> Glyph.Info
+    else -> Glyph.Pause
+}
+
+private fun actionLabel(status: String) = when (status) {
+    "paused" -> "继续"
+    "complete" -> "导出"
+    "error" -> "详情"
+    else -> "暂停"
+}
+
+@Composable
+private fun statusColor(status: String): Color {
+    val c = MaterialTheme.colorScheme
+    return when (status) {
+        "waiting" -> c.tertiary
+        "paused" -> c.outline
+        "error" -> c.error
+        else -> c.primary
+    }
+}
+
+@Composable
+private fun PageHeader(title: String, subtitle: String, brand: Boolean = false) {
+    Row(Modifier.fillMaxWidth().padding(top = 12.dp, bottom = 8.dp), verticalAlignment = Alignment.CenterVertically) {
+        if (brand) {
+            val c = MaterialTheme.colorScheme
+            Box(
+                Modifier.size(48.dp).clip(RoundedCornerShape(16.dp)).background(Brush.linearGradient(listOf(c.primary, c.tertiary))),
+                contentAlignment = Alignment.Center,
+            ) { Icon(Glyph.ArrowDown, null, Modifier.size(26.dp), tint = c.onPrimary) }
+            Spacer(Modifier.width(14.dp))
+        }
+        Column {
+            Text(title, style = MaterialTheme.typography.headlineMedium, fontWeight = FontWeight.Bold)
+            Text(subtitle, style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
+        }
+    }
+}
+
+@Composable
+private fun SpeedCard(history: List<Long>, active: Int, waiting: Int, paused: Int) {
+    val c = MaterialTheme.colorScheme
+    val parts = fmt(history.lastOrNull() ?: 0L).split(' ')
+    Column(
+        Modifier.fillMaxWidth().clip(RoundedCornerShape(28.dp))
+            .background(Brush.linearGradient(listOf(c.primaryContainer, c.secondaryContainer)))
+            .padding(start = 22.dp, top = 20.dp, end = 22.dp, bottom = 18.dp),
+    ) {
+        Text("实时速度", style = MaterialTheme.typography.labelLarge, color = c.onPrimaryContainer.copy(alpha = .72f))
+        Row {
+            Text(
+                parts[0],
+                Modifier.alignByBaseline(),
+                color = c.onPrimaryContainer,
+                style = MaterialTheme.typography.displayMedium.copy(fontWeight = FontWeight.Bold, fontFeatureSettings = "tnum"),
+            )
+            Spacer(Modifier.width(6.dp))
+            Text(
+                "${parts.getOrElse(1) { "B" }}/s",
+                Modifier.alignByBaseline(),
+                color = c.onPrimaryContainer.copy(alpha = .8f),
+                style = MaterialTheme.typography.titleMedium,
+            )
+        }
+        Spacer(Modifier.height(10.dp))
+        Sparkline(history, c.primary, Modifier.fillMaxWidth().height(56.dp))
+        Spacer(Modifier.height(14.dp))
+        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            Pill("下载中 $active")
+            Pill("排队 $waiting")
+            Pill("暂停 $paused")
+        }
+    }
+}
+
+@Composable
+private fun Pill(text: String) {
+    val c = MaterialTheme.colorScheme
+    Text(
+        text,
+        Modifier.clip(CircleShape).background(c.onPrimaryContainer.copy(alpha = .08f)).padding(horizontal = 12.dp, vertical = 5.dp),
+        color = c.onPrimaryContainer,
+        style = MaterialTheme.typography.labelMedium,
+    )
+}
+
+/** Last 60 seconds of total speed, newest on the right. */
+@Composable
+private fun Sparkline(values: List<Long>, color: Color, modifier: Modifier = Modifier) {
+    Canvas(modifier) {
+        val slots = 60
+        val stroke = 2.5.dp.toPx()
+        val shown = values.takeLast(slots)
+        if (shown.size < 2) {
+            val y = size.height - stroke / 2
+            drawLine(color.copy(alpha = .35f), Offset(0f, y), Offset(size.width, y), stroke, StrokeCap.Round)
+            return@Canvas
+        }
+        val step = size.width / (slots - 1)
+        val start = slots - shown.size
+        val peak = shown.max().coerceAtLeast(1L).toFloat()
+        val line = Path()
+        var px = 0f
+        var py = 0f
+        shown.forEachIndexed { i, v ->
+            val x = (start + i) * step
+            val y = stroke / 2 + (size.height - stroke) * (1f - v / peak)
+            if (i == 0) line.moveTo(x, y) else line.cubicTo((px + x) / 2, py, (px + x) / 2, y, x, y)
+            px = x
+            py = y
+        }
+        val area = Path().apply {
+            addPath(line)
+            lineTo(size.width, size.height)
+            lineTo(start * step, size.height)
+            close()
+        }
+        drawPath(area, Brush.verticalGradient(listOf(color.copy(alpha = .28f), Color.Transparent)))
+        drawPath(line, color, style = Stroke(width = stroke, cap = StrokeCap.Round, join = StrokeJoin.Round))
+    }
+}
+
+@Composable
+private fun TaskBadge(task: Task, size: Dp = 44.dp) {
+    val c = MaterialTheme.colorScheme
+    val shape = RoundedCornerShape(size * 0.32f)
+    if (task.finished) {
+        val ext = if (task.paths.size > 1) "BT" else extension(task.name)
+        val (bg, fg) = when (ext) {
+            in MEDIA -> c.tertiaryContainer to c.onTertiaryContainer
+            in ARCHIVE -> c.secondaryContainer to c.onSecondaryContainer
+            else -> c.primaryContainer to c.onPrimaryContainer
+        }
+        Box(Modifier.size(size).clip(shape).background(bg), contentAlignment = Alignment.Center) {
+            if (ext.isEmpty()) Icon(Glyph.Check, null, Modifier.size(size / 2), tint = fg)
+            else Text(ext, color = fg, fontWeight = FontWeight.Bold, fontSize = if (ext.length > 3) 10.sp else 12.sp, maxLines = 1)
+        }
+    } else {
+        val tone = statusColor(task.status)
+        Box(Modifier.size(size).clip(shape).background(tone.copy(alpha = .14f)), contentAlignment = Alignment.Center) {
+            Icon(statusIcon(task.status), null, Modifier.size(size / 2), tint = tone)
+        }
+    }
+}
+
+@Composable
+private fun TaskProgress(task: Task, tone: Color, height: Dp = 6.dp) {
+    val modifier = Modifier.fillMaxWidth().height(height)
+    if (task.status == "active" && task.total == 0L) {
+        LinearProgressIndicator(modifier = modifier, color = tone, trackColor = tone.copy(alpha = .16f), strokeCap = StrokeCap.Round)
+    } else {
+        val value by animateFloatAsState(task.progress, label = "progress")
+        LinearProgressIndicator(progress = { value }, modifier = modifier, color = tone, trackColor = tone.copy(alpha = .16f), strokeCap = StrokeCap.Round)
+    }
+}
+
+@Composable
+private fun TaskCard(task: Task, onOpen: (Task) -> Unit, onAction: (Task) -> Unit, onRemove: (Task) -> Unit, modifier: Modifier = Modifier) {
+    val c = MaterialTheme.colorScheme
+    val tone = statusColor(task.status)
+    Column(
+        modifier.fillMaxWidth().clip(RoundedCornerShape(24.dp)).background(c.surfaceContainerLow)
+            .combinedClickable(onClick = { onOpen(task) }, onLongClick = { onRemove(task) })
+            .padding(16.dp),
+    ) {
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            TaskBadge(task)
+            Spacer(Modifier.width(14.dp))
+            Column(Modifier.weight(1f)) {
+                Text(task.name, style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.SemiBold, maxLines = 2, overflow = TextOverflow.Ellipsis)
+                Spacer(Modifier.height(3.dp))
+                Text(
+                    if (task.status == "active") "下载中 · ${fmt(task.speed)}/s" else statusLabel(task.status),
+                    style = MaterialTheme.typography.labelMedium,
+                    color = tone,
+                    maxLines = 1,
+                )
+            }
+            Spacer(Modifier.width(8.dp))
+            FilledTonalIconButton(onClick = { onAction(task) }) { Icon(actionIcon(task.status), actionLabel(task.status)) }
+        }
+        if (task.status == "error") {
+            Spacer(Modifier.height(10.dp))
+            Text(
+                task.error.ifBlank { "下载失败，点按查看详情" },
+                style = MaterialTheme.typography.bodySmall,
+                color = c.error,
+                maxLines = 2,
+                overflow = TextOverflow.Ellipsis,
+            )
+        } else {
+            Spacer(Modifier.height(14.dp))
+            TaskProgress(task, tone)
+            Spacer(Modifier.height(8.dp))
+            Row {
+                Text(
+                    (if (task.total > 0) percent(task.progress) + " · " else "") + sizeText(task),
+                    style = MaterialTheme.typography.labelMedium.copy(fontFeatureSettings = "tnum"),
+                    color = c.onSurfaceVariant,
+                    maxLines = 1,
+                )
+                Spacer(Modifier.weight(1f))
+                if (task.status == "active" && task.eta >= 0) Text(
+                    "剩余 ${duration(task.eta)}",
+                    style = MaterialTheme.typography.labelMedium,
+                    color = c.onSurfaceVariant,
+                    maxLines = 1,
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun FinishedRow(task: Task, onOpen: (Task) -> Unit, onAction: (Task) -> Unit, onRemove: (Task) -> Unit, modifier: Modifier = Modifier) {
+    val c = MaterialTheme.colorScheme
+    Row(
+        modifier.fillMaxWidth().clip(RoundedCornerShape(20.dp)).background(c.surfaceContainerLow)
+            .combinedClickable(onClick = { onOpen(task) }, onLongClick = { onRemove(task) })
+            .padding(start = 14.dp, top = 12.dp, end = 6.dp, bottom = 12.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        TaskBadge(task)
+        Spacer(Modifier.width(14.dp))
+        Column(Modifier.weight(1f)) {
+            Text(task.name, style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.SemiBold, maxLines = 2, overflow = TextOverflow.Ellipsis)
+            Text(
+                fmt(task.total) + if (task.paths.size > 1) " · ${task.paths.size} 个文件" else "",
+                style = MaterialTheme.typography.bodySmall,
+                color = c.onSurfaceVariant,
+            )
+        }
+        IconButton(onClick = { onAction(task) }) { Icon(Glyph.SaveAlt, "导出", tint = c.primary) }
+    }
+}
+
+@Composable
+private fun EmptyState(icon: ImageVector, title: String, hint: String) {
+    val c = MaterialTheme.colorScheme
+    Column(Modifier.fillMaxWidth().padding(horizontal = 24.dp, vertical = 40.dp), horizontalAlignment = Alignment.CenterHorizontally) {
+        Box(Modifier.size(96.dp).clip(CircleShape).background(c.surfaceContainerHigh), contentAlignment = Alignment.Center) {
+            Icon(icon, null, Modifier.size(44.dp), tint = c.primary)
+        }
+        Spacer(Modifier.height(20.dp))
+        Text(title, style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold)
+        Spacer(Modifier.height(6.dp))
+        Text(hint, style = MaterialTheme.typography.bodyMedium, color = c.onSurfaceVariant, textAlign = TextAlign.Center)
+    }
+}
+
+@Composable
+private fun Section(title: String, content: @Composable ColumnScope.() -> Unit) {
+    Column {
+        Text(
+            title,
+            Modifier.padding(start = 8.dp, bottom = 8.dp),
+            style = MaterialTheme.typography.labelLarge,
+            color = MaterialTheme.colorScheme.primary,
+        )
+        Column(Modifier.fillMaxWidth().clip(RoundedCornerShape(24.dp)).background(MaterialTheme.colorScheme.surfaceContainerLow), content = content)
+    }
+}
+
+@Composable
+private fun SectionDivider() {
+    HorizontalDivider(Modifier.padding(horizontal = 16.dp), color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = .5f))
+}
+
+@Composable
+private fun SwitchRow(title: String, summary: String, checked: Boolean, enabled: Boolean = true, onChange: (Boolean) -> Unit) {
+    val c = MaterialTheme.colorScheme
+    Row(
+        Modifier.fillMaxWidth()
+            .toggleable(value = checked, enabled = enabled, role = Role.Switch, onValueChange = onChange)
+            .padding(horizontal = 16.dp, vertical = 14.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Column(Modifier.weight(1f)) {
+            Text(title, style = MaterialTheme.typography.bodyLarge, color = if (enabled) c.onSurface else c.onSurface.copy(alpha = .38f))
+            Text(summary, style = MaterialTheme.typography.bodySmall, color = c.onSurfaceVariant)
+        }
+        Spacer(Modifier.width(12.dp))
+        Switch(checked = checked, onCheckedChange = null, enabled = enabled)
+    }
+}
+
+@Composable
+private fun InfoRow(label: String, value: String) {
+    Row(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 12.dp)) {
+        Text(label, Modifier.width(84.dp), style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
+        Text(value, Modifier.weight(1f), style = MaterialTheme.typography.bodyMedium, textAlign = TextAlign.End)
     }
 }

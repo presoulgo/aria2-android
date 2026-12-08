@@ -1,0 +1,8 @@
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp" android:height="108dp" android:viewportWidth="108" android:viewportHeight="108">
+    <!-- Arrow flowing into a stream: 轻流 -->
+    <path android:pathData="M54,29V62M43,51L54,62L65,51" android:strokeColor="#FFFFFFFF" android:strokeWidth="6.5"
+        android:strokeLineCap="round" android:strokeLineJoin="round"/>
+    <path android:pathData="M35,76c3.2,-3.4 6.3,-3.4 9.5,0s6.3,3.4 9.5,0s6.3,-3.4 9.5,0s6.3,3.4 9.5,0" android:strokeColor="#FFFFFFFF"
+        android:strokeWidth="6.5" android:strokeLineCap="round" android:strokeLineJoin="round"/>
+</vector>
